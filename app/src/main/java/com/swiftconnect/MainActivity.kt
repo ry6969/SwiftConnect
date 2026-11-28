@@ -1,11 +1,11 @@
 package com.swiftconnect
 
 import android.Manifest
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
@@ -16,9 +16,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,6 +35,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -47,6 +51,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,18 +68,23 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.swiftconnect.bluetooth.AssociationResult
 import com.swiftconnect.bluetooth.AudioDeviceInfo
-import com.swiftconnect.bluetooth.CompanionAssociation
+import com.swiftconnect.comm.HandoffStage
+import com.swiftconnect.comm.HandoffState
+import com.swiftconnect.comm.PairingUiState
+import com.swiftconnect.comm.PendingPairing
 import com.swiftconnect.ui.theme.SwiftConnectTheme
-
+import kotlinx.coroutines.delay
+import android.provider.Settings
 
 private val Ink = Color(0xFF0A0F24)
 private val Primary = Color(0xFF3D82F6)
@@ -86,27 +99,26 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { viewModel.onPermissionResult() }
+    ) {
+        viewModel.onPermissionResult()
+        startListeningService()
+    }
 
-    // Only opens the chooser. The picked device arrives in the association callback below.
-    private val associationLauncher = registerForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult()
-    ) { }
+    /** Starts the background service once Bluetooth permissions are granted. */
+    private fun startListeningService() {
+        if (AppContainer.get(this).ble.hasPermissions()) {
+            startForegroundService(Intent(this, SwiftConnectService::class.java))
+        }
+    }
 
-    private fun startPeripheralAssociation() {
-        CompanionAssociation.start(
-            activity = this,
-            onPending = { sender ->
-                associationLauncher.launch(IntentSenderRequest.Builder(sender).build())
-            },
-            onResult = { result ->
-                when (result) {
-                    is AssociationResult.Created -> viewModel.onPeripheralAssociated(result)
-                    is AssociationResult.Failed ->
-                        Toast.makeText(this, result.reason, Toast.LENGTH_LONG).show()
-                }
-            }
-        )
+    override fun onStart() {
+        super.onStart()
+        AppVisibility.inForeground = true
+    }
+
+    override fun onStop() {
+        AppVisibility.inForeground = false
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,7 +127,8 @@ class MainActivity : ComponentActivity() {
             arrayOf(
                 Manifest.permission.BLUETOOTH_CONNECT,
                 Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_ADVERTISE
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.POST_NOTIFICATIONS
             )
         )
         setContent {
@@ -127,10 +140,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
 @Composable
 fun HomeScreen(vm: HomeViewModel) {
     val devices by vm.devices.collectAsState()
     val selected by vm.selected.collectAsState()
+    val incoming by vm.incomingPairing.collectAsState()
+    val handoff by vm.handoff.collectAsState()
 
     val context = LocalContext.current
     LaunchedEffect(Unit) {
@@ -150,6 +166,155 @@ fun HomeScreen(vm: HomeViewModel) {
 
     vm.pickerOptions?.let { options ->
         PeripheralPickerDialog(options, onPick = vm::onPickPeripheral, onDismiss = vm::dismissPicker)
+    }
+
+    // Phone A: add-phone dialog.
+    val pairing = vm.pairingState
+    if (pairing != PairingUiState.Idle) {
+        PairingDialog(pairing, onSubmit = vm::onCodeEntered, onCancel = vm::dismissPairing)
+    }
+
+    // Phone B: someone wants to add this phone.
+    incoming?.let { IncomingPairingDialog(it, onDecline = vm::declineIncomingPairing) }
+
+    if (handoff.stage != HandoffStage.IDLE) {
+        HandoffDialog(
+            state = handoff,
+            onClose = vm::dismissHandoff,
+            onOpenSettings = { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+        )
+    }
+}
+
+@Composable
+fun NeoCard(content: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(20.dp)
+    Box(Modifier.padding(end = 4.dp, bottom = 4.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .hardShadow(20.dp)
+                .clip(shape)
+                .background(Color.White)
+                .border(2.dp, Ink, shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            content = content
+        )
+    }
+}
+
+/** Shrinking bar + seconds left, counting down to [deadlineMs]. */
+@Composable
+fun CountdownBar(deadlineMs: Long, totalMs: Long = 10_000L) {
+    var remaining by remember(deadlineMs) { mutableLongStateOf(deadlineMs - System.currentTimeMillis()) }
+    LaunchedEffect(deadlineMs) {
+        while (remaining > 0) {
+            delay(100)
+            remaining = deadlineMs - System.currentTimeMillis()
+        }
+    }
+    val shape = RoundedCornerShape(6.dp)
+    val fraction = remaining.coerceIn(0L, totalMs).toFloat() / totalMs
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            "${(remaining.coerceAtLeast(0L) + 999) / 1000}s left",
+            fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Muted
+        )
+        Box(
+            Modifier.fillMaxWidth().height(12.dp).clip(shape)
+                .background(LightTint).border(2.dp, Ink, shape)
+        ) {
+            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Primary))
+        }
+    }
+}
+
+@Composable
+fun PairingDialog(state: PairingUiState, onSubmit: (String) -> Unit, onCancel: () -> Unit) {
+    Dialog(onDismissRequest = onCancel) {
+        NeoCard {
+            when (state) {
+                PairingUiState.Searching -> {
+                    Text("Add phone", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("Looking for a nearby phone running SwiftConnect...", fontSize = 13.sp, color = Muted)
+                    NeoButton("Cancel", Color.White, Ink, onCancel, icon = Icons.Default.Close,
+                        modifier = Modifier.fillMaxWidth().height(48.dp))
+                }
+                is PairingUiState.EnterCode -> EnterCodeContent(state, onSubmit, onCancel)
+                is PairingUiState.Confirming -> {
+                    Text("Pairing...", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("Finishing up with ${state.peerName}.", fontSize = 13.sp, color = Muted)
+                }
+                is PairingUiState.Failed -> {
+                    Text("Couldn't add phone", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(state.message, fontSize = 13.sp, color = Muted)
+                    NeoButton("Close", Color.White, Ink, onCancel, icon = Icons.Default.Close,
+                        modifier = Modifier.fillMaxWidth().height(48.dp))
+                }
+                PairingUiState.Idle -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnterCodeContent(
+    state: PairingUiState.EnterCode,
+    onSubmit: (String) -> Unit,
+    onCancel: () -> Unit
+) {
+    var code by remember { mutableStateOf("") }
+    val fieldShape = RoundedCornerShape(12.dp)
+
+    Text("Enter the code", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Text(
+        "${state.peerName} is showing a 6-digit code. Type it here.",
+        fontSize = 13.sp, color = Muted
+    )
+    CountdownBar(state.deadlineMs)
+    BasicTextField(
+        value = code,
+        onValueChange = { code = it.filter(Char::isDigit).take(6) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        textStyle = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink, letterSpacing = 6.sp),
+        modifier = Modifier.fillMaxWidth().clip(fieldShape).background(LightTint)
+            .border(2.dp, Ink, fieldShape).padding(14.dp)
+    )
+    state.error?.let { Text(it, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = DeleteRed) }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        NeoButton("Cancel", Color.White, Ink, onCancel, icon = Icons.Default.Close,
+            modifier = Modifier.weight(1f).height(48.dp))
+        NeoButton("Add", Primary, Ink, { if (code.length == 6) onSubmit(code) },
+            modifier = Modifier.weight(1f).height(48.dp))
+    }
+}
+
+@Composable
+fun IncomingPairingDialog(pending: PendingPairing, onDecline: () -> Unit) {
+    val boxShape = RoundedCornerShape(12.dp)
+    Dialog(onDismissRequest = {}) {
+        NeoCard {
+            Text(
+                "${pending.peerName} wants to add this phone",
+                fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink
+            )
+            Text("Type this code on ${pending.peerName}:", fontSize = 13.sp, color = Muted)
+            Box(
+                Modifier.fillMaxWidth().clip(boxShape).background(LightTint)
+                    .border(2.dp, Ink, boxShape).padding(14.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    pending.code.chunked(3).joinToString(" "),
+                    fontSize = 36.sp, fontWeight = FontWeight.Bold, color = Ink, letterSpacing = 4.sp
+                )
+            }
+            CountdownBar(pending.expiresAtMs)
+            NeoButton("Decline", Color.White, Ink, onDecline, icon = Icons.Default.Close,
+                modifier = Modifier.fillMaxWidth().height(48.dp))
+        }
     }
 }
 
@@ -474,7 +639,8 @@ fun PeripheralRow(device: Device, onClick: () -> Unit, onSwitchHere: () -> Unit)
         IconTile(Icons.Default.Headphones, device.status)
         Spacer12()
         DeviceTexts(device, Modifier.weight(1f))
-        if (device.status != DeviceStatus.Offline) {
+        val heldHere = (device.status as? DeviceStatus.ConnectedTo)?.isThisPhone == true
+        if (!heldHere) {
             Spacer12()
             NeoButton(
                 text = "Switch Here", container = Primary, content = Ink,
@@ -581,7 +747,11 @@ fun DeviceDetailsDialog(device: Device, onClose: () -> Unit, onDelete: () -> Uni
                     DashedDivider()
                     DetailField("Status", device.status.label())
                     DashedDivider()
-                    DetailField("Bluetooth Address", device.address)
+                    if (device.type == DeviceType.MOBILE) {
+                        DetailField("Device ID", device.id.take(8).uppercase())
+                    } else {
+                        DetailField("Bluetooth Address", device.address)
+                    }
                 }
 
                 // Buttons
@@ -597,6 +767,55 @@ fun DeviceDetailsDialog(device: Device, onClose: () -> Unit, onDelete: () -> Uni
                 }
             }
         }
+    }
+}
+
+@Composable
+fun HandoffDialog(state: HandoffState, onClose: () -> Unit, onOpenSettings: () -> Unit) {
+    // Success closes itself after a moment.
+    LaunchedEffect(state.stage) {
+        if (state.stage == HandoffStage.DONE) {
+            delay(2_500)
+            onClose()
+        }
+    }
+    Dialog(onDismissRequest = onClose) {
+        NeoCard {
+            when (state.stage) {
+                HandoffStage.DONE -> {
+                    Text("Connected", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("${state.accessoryName} is now on this phone.", fontSize = 13.sp, color = Muted)
+                    state.message?.let { Text(it, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Muted) }
+                }
+                HandoffStage.FAILED -> {
+                    Text("Handoff failed", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(state.message ?: "Something went wrong.", fontSize = 13.sp, color = Muted)
+                    NeoButton("Open Bluetooth settings", Primary, Ink, onOpenSettings,
+                        modifier = Modifier.fillMaxWidth().height(48.dp))
+                    NeoButton("Close", Color.White, Ink, onClose, icon = Icons.Default.Close,
+                        modifier = Modifier.fillMaxWidth().height(48.dp))
+                }
+                else -> {
+                    Text("Switching ${state.accessoryName}", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("Step ${state.stage.step} of 5", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Muted)
+                    Text(handoffStageText(state), fontSize = 13.sp, color = Muted)
+                    NeoButton("Cancel", Color.White, Ink, onClose, icon = Icons.Default.Close,
+                        modifier = Modifier.fillMaxWidth().height(48.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun handoffStageText(state: HandoffState): String {
+    val peer = state.peerName ?: "the other phone"
+    return when (state.stage) {
+        HandoffStage.SEARCHING -> "Looking for your other device..."
+        HandoffStage.QUERYING -> "Checking whether $peer has the earbuds..."
+        HandoffStage.REQUESTING -> "Asking $peer to let go..."
+        HandoffStage.WAITING_FOR_CONFIRMATION -> "Waiting for $peer to confirm..."
+        HandoffStage.CONNECTING -> "Connecting the earbuds to this phone..."
+        else -> ""
     }
 }
 

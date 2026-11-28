@@ -58,18 +58,24 @@ class BluetoothController private constructor(context: Context) {
     private val _events = MutableSharedFlow<ConnectionEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<ConnectionEvent> = _events
 
+    private val _bluetoothOn = MutableStateFlow(adapter?.isEnabled == true)
+    val bluetoothOn: StateFlow<Boolean> = _bluetoothOn
+
+    fun isBluetoothOn(): Boolean = adapter?.isEnabled == true
+
     // ---------- setup ----------
 
     fun hasPermission(): Boolean =
         appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
 
-    /** Safe to call many times. Call again after the permission is granted. */
+    /** Safe to call many times. Call again after the permission is granted or Bluetooth turns on. */
     @Synchronized
     fun start() {
         registerReceiverOnce()
         if (proxiesRequested || !hasPermission()) return
         val ad = adapter ?: return
+        if (!ad.isEnabled) return // can't request proxies while Bluetooth is off; retried on STATE_ON
         proxiesRequested = true
         ad.getProfileProxy(appContext, proxyListener, BluetoothProfile.A2DP)
         ad.getProfileProxy(appContext, proxyListener, BluetoothProfile.HEADSET)
@@ -115,6 +121,22 @@ class BluetoothController private constructor(context: Context) {
         }
         // EXPORTED, same as BTProbe: these broadcasts come from the Bluetooth app.
         appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+
+        // Bluetooth turned on/off: keep our flag current and re-request the profile proxies.
+        val stateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                when (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                    BluetoothAdapter.STATE_ON -> {
+                        _bluetoothOn.value = true
+                        start()
+                    }
+                    BluetoothAdapter.STATE_OFF -> _bluetoothOn.value = false
+                }
+            }
+        }
+        appContext.registerReceiver(
+            stateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), Context.RECEIVER_EXPORTED
+        )
     }
 
     // ---------- queries (public API only) ----------

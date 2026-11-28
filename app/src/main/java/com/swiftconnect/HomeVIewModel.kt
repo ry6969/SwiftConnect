@@ -2,23 +2,24 @@ package com.swiftconnect
 
 import android.app.Application
 import android.bluetooth.BluetoothProfile
-import android.os.SystemClock
-import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.swiftconnect.ble.BleResult
-import com.swiftconnect.ble.BleTransport
-import com.swiftconnect.bluetooth.AssociationResult
 import com.swiftconnect.bluetooth.AudioDeviceInfo
-import com.swiftconnect.bluetooth.BluetoothController
-import com.swiftconnect.bluetooth.BtResult
 import com.swiftconnect.bluetooth.CompanionAssociation
-import com.swiftconnect.data.AppDatabase
-import com.swiftconnect.data.DeviceRepository
+import com.swiftconnect.comm.ConfirmResult
+import com.swiftconnect.comm.HandoffCoordinator
+import com.swiftconnect.comm.HandoffState
+import com.swiftconnect.comm.OfferResult
+import com.swiftconnect.comm.PairingInitiator
+import com.swiftconnect.comm.PairingUiState
+import com.swiftconnect.comm.PeerClient
+import com.swiftconnect.comm.PendingPairing
 import com.swiftconnect.data.PeripheralEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,13 +31,26 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val repo = DeviceRepository(AppDatabase.get(app))
-    private val bt = BluetoothController.get(app)
+    // Shared with the background service: one BLE server, one set of responders.
+    private val core = AppContainer.get(app)
+    private val repo = core.repo
+    private val bt = core.bt
+    private val ble = core.ble
+    private val localName = core.localName
+    private val pairingResponder = core.pairingResponder
 
-    private val ble = BleTransport.get(app)
+    private val pairingInitiator = PairingInitiator(ble, repo) { localName }
+
+    private val peerClient = PeerClient(ble, repo)
+    private val coordinator = HandoffCoordinator(ble, repo, bt, peerClient)
+
+    /** Phone A: progress of the current handoff (drives the dialog). */
+    val handoff: StateFlow<HandoffState> = coordinator.state
+    private var handoffJob: Job? = null
 
     // One-shot messages for the UI (shown as Toasts).
     private val messageChannel = Channel<String>(Channel.BUFFERED)
@@ -62,16 +76,28 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         list.firstOrNull { it.id == id }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    // ---- pairing UI state ----
+    /** Phone A: the add-phone dialog. */
+    var pairingState by mutableStateOf<PairingUiState>(PairingUiState.Idle)
+        private set
+
+    /** Phone B: someone is trying to add this phone. */
+    val incomingPairing: StateFlow<PendingPairing?> = pairingResponder.pending
+
+    private var pairingJob: Job? = null
+    private var timerJob: Job? = null
+    private var currentOffer: PairingInitiator.Offer? = null
+
+    // ---- earbuds picker ----
+    var pickerOptions by mutableStateOf<List<AudioDeviceInfo>?>(null)
+        private set
+
     init {
+        core.startListening()
 
-        // TEMPORARY test handler for Step 5a. Replaced by the signed protocol in 5b.
-        ble.requestHandler = { request ->
-            if (request.decodeToString() == "PING") "PONG".encodeToByteArray() else null
+        viewModelScope.launch {
+            pairingResponder.events.collect { messageChannel.send(it) }
         }
-        ble.startServer()
-
-        bt.start()
-
         // Once Bluetooth is ready, set each stored peripheral's status from this phone's own state.
         viewModelScope.launch {
             bt.ready.first { it }
@@ -83,20 +109,22 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 if (e.profile == BluetoothProfile.A2DP) refreshLocalStatus(e.address)
             }
         }
+
+        // "Released <earbuds> to <phone>" when another phone took the earbuds from this one.
+        viewModelScope.launch {
+            core.responder.events.collect { messageChannel.send(it) }
+        }
     }
 
-    // TEMPORARY: "This phone" becomes the real device name in Step 6.
     private fun refreshLocalStatus(address: String) {
         setStatus(
             address,
-            if (bt.isA2dpConnected(address)) DeviceStatus.ConnectedTo(THIS_PHONE) else DeviceStatus.Offline
+            if (bt.isA2dpConnected(address)) DeviceStatus.ConnectedTo(localName, isThisPhone = true)
+            else DeviceStatus.Offline
         )
     }
 
-    fun onPermissionResult() {
-        bt.start()
-        ble.startServer()
-    }
+    fun onPermissionResult() = core.startListening()
 
     fun select(device: Device) { selectedId.value = device.id }
     fun dismissDetails() { selectedId.value = null }
@@ -119,69 +147,100 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-        // TEMPORARY Step 5a test: find another phone running the app and PING it.
-        // Replaced by the real add-device flow in Step 6.
-        fun onAddMobile() {
-            viewModelScope.launch {
-                messageChannel.send("Searching for another SwiftConnect phone...")
-                val t0 = SystemClock.elapsedRealtime()
-                val peer = ble.findPeer(timeoutMs = 5_000)
-                if (peer == null) {
-                    messageChannel.send("Other device not found")
-                    return@launch
-                }
-                val found = SystemClock.elapsedRealtime() - t0
-                when (val r = ble.request(peer, "PING".encodeToByteArray(), timeoutMs = 5_000)) {
-                    is BleResult.Success -> {
-                        val total = SystemClock.elapsedRealtime() - t0
-                        messageChannel.send(
-                            "Got ${r.value.decodeToString()} from ${peer.deviceId.toString().take(8)} " +
-                                    "(found in $found ms, round trip $total ms)"
-                        )
+    // ------------------------------------------------------------ add a phone (Step 6)
+
+    fun onAddMobile() {
+        if (pairingState != PairingUiState.Idle) return
+        if (!bt.isBluetoothOn()) {
+            messageChannel.trySend("Turn on Bluetooth first")
+            return
+        }
+        if (!ble.hasPermissions()) {
+            messageChannel.trySend("Bluetooth permissions are needed. Allow them in Settings > Apps > SwiftConnect.")
+            return
+        }
+        pairingJob = viewModelScope.launch {
+            pairingState = PairingUiState.Searching
+
+            val known = repo.getMobiles()
+                .mapNotNull { runCatching { UUID.fromString(it.deviceId) }.getOrNull() }
+                .toSet()
+            val peer = try {
+                ble.findPeer(timeoutMs = 6_000, exclude = known)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (peer == null) {
+                pairingState = PairingUiState.Failed(
+                    "No new SwiftConnect phone found nearby. Open the app on the other phone and try again."
+                )
+                return@launch
+            }
+
+            when (val r = pairingInitiator.requestPairing(peer)) {
+                is OfferResult.Failed -> pairingState = PairingUiState.Failed(r.reason)
+                is OfferResult.Ok -> {
+                    currentOffer = r.offer
+                    pairingState = PairingUiState.EnterCode(
+                        peerName = r.offer.peerName,
+                        deadlineMs = System.currentTimeMillis() + CODE_WINDOW_MS
+                    )
+                    timerJob = launch {
+                        delay(CODE_WINDOW_MS)
+                        if (pairingState is PairingUiState.EnterCode) {
+                            currentOffer = null
+                            pairingState = PairingUiState.Failed("Time ran out. Nothing was added.")
+                        }
                     }
-                    is BleResult.Failure -> messageChannel.send("Request failed: ${r.reason}")
                 }
             }
         }
+    }
 
-    fun onPeripheralAssociated(result: AssociationResult.Created) {
-        viewModelScope.launch {
-            repo.addPeripheral(
-                PeripheralEntity(
-                    address = result.address,
-                    name = result.name,
-                    cdmAssociationId = result.associationId
-                )
-            )
+    fun onCodeEntered(code: String) {
+        val offer = currentOffer ?: return
+        val state = pairingState as? PairingUiState.EnterCode ?: return
+        if (code != offer.expectedCode) {
+            pairingState = state.copy(error = "That code doesn't match the one on ${offer.peerName}")
+            return
+        }
+        timerJob?.cancel()
+        pairingState = PairingUiState.Confirming(offer.peerName)
+        pairingJob = viewModelScope.launch {
+            when (val r = pairingInitiator.confirm(offer)) {
+                ConfirmResult.Ok -> {
+                    messageChannel.send("Added ${offer.peerName}")
+                    pairingState = PairingUiState.Idle
+                }
+                is ConfirmResult.Failed -> pairingState = PairingUiState.Failed(r.reason)
+            }
+            currentOffer = null
         }
     }
 
-    // TEMPORARY test cycle (like BTProbe): release, wait 3s, reconnect.
-    // Becomes the real handoff in Step 8.
-    fun onSwitchHere(device: Device) {
-        viewModelScope.launch {
-            Log.d(TAG, "--- test cycle on ${device.name} (${device.id}) ---")
-            Log.d(TAG, "release -> ${describe(bt.releaseAccessory(device.id))}")
-            delay(3_000)
-            Log.d(TAG, "connect -> ${describe(bt.connectAccessory(device.id))}")
-        }
+    /** Cancel button, or closing the dialog. */
+    fun dismissPairing() {
+        pairingJob?.cancel()
+        timerJob?.cancel()
+        currentOffer = null
+        pairingState = PairingUiState.Idle
     }
 
-    private fun describe(r: BtResult) = when (r) {
-        BtResult.Success -> "SUCCESS"
-        is BtResult.Failure -> "FAILED: ${r.reason}"
-    }
+    fun declineIncomingPairing() = pairingResponder.decline()
 
-    private companion object {
-        const val TAG = "SwiftConnect"
-        const val THIS_PHONE = "This phone"
-    }
-
-    // null = picker closed
-    var pickerOptions by mutableStateOf<List<AudioDeviceInfo>?>(null)
-        private set
+    // ------------------------------------------------------------ add earbuds (Step 4)
 
     fun onAddPeripheral() {
+        if (!bt.isBluetoothOn()) {
+            messageChannel.trySend("Turn on Bluetooth first")
+            return
+        }
+        if (!bt.hasPermission()) {
+            messageChannel.trySend("Bluetooth permission is needed to list paired earbuds")
+            return
+        }
         pickerOptions = bt.bondedAudioDevices()
     }
 
@@ -192,5 +251,32 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             repo.addPeripheral(PeripheralEntity(address = info.address, name = info.name))
             pickerOptions = null
         }
+    }
+
+    // TEMPORARY test cycle (like BTProbe): release, wait 3s, reconnect.
+    // Becomes the real handoff in Step 8.
+    // ------------------------------------------------------------ handoff (Step 8)
+
+    fun onSwitchHere(device: Device) {
+        if (!bt.isBluetoothOn()) {
+            messageChannel.trySend("Turn on Bluetooth first")
+            return
+        }
+        if (!ble.hasPermissions()) {
+            messageChannel.trySend("Bluetooth permissions are needed. Allow them in Settings > Apps > SwiftConnect.")
+            return
+        }
+        handoffJob = viewModelScope.launch { coordinator.run(device.id, device.name) }
+    }
+
+    /** Cancel, Close, or the result auto-dismissing. */
+    fun dismissHandoff() {
+        handoffJob?.cancel()
+        coordinator.reset()
+    }
+
+    private companion object {
+        const val TAG = "SwiftConnect"
+        const val CODE_WINDOW_MS = 10_000L
     }
 }

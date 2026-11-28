@@ -189,7 +189,12 @@ class BleTransport private constructor(context: Context) {
      * Scans for another SwiftConnect phone. With [matchId] set, only that phone counts.
      * Returns null if nothing is found within [timeoutMs].
      */
-    suspend fun findPeer(timeoutMs: Long, matchId: UUID? = null): Peer? =
+    suspend fun findPeer(
+        timeoutMs: Long,
+        matchId: UUID? = null,
+        exclude: Set<UUID> = emptySet(),
+        onlyIds: Set<UUID>? = null
+    ): Peer? =
         withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine<Peer> { cont ->
                 val scanner = manager?.adapter?.bluetoothLeScanner
@@ -203,7 +208,8 @@ class BleTransport private constructor(context: Context) {
                         val bytes = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID) ?: return
                         if (bytes.size != 16) return
                         val id = bytesToUuid(bytes)
-                        if (id == localId) return
+                        if (id == localId || id in exclude) return
+                        if (onlyIds != null && id !in onlyIds) return
                         if (matchId != null && id != matchId) return
                         if (cont.isActive) {
                             scanner.stopScan(this)
@@ -278,7 +284,12 @@ class BleTransport private constructor(context: Context) {
      * Connects to [peer], sends [payload], and waits for the reply.
      * [timeoutMs] covers the whole thing (connect + send + reply).
      */
-    suspend fun request(peer: Peer, payload: ByteArray, timeoutMs: Long): BleResult<ByteArray> {
+    suspend fun request(
+        peer: Peer,
+        payload: ByteArray,
+        timeoutMs: Long,
+        onSent: () -> Unit = {}
+    ): BleResult<ByteArray> {
         if (!hasPermissions()) return BleResult.Failure("Bluetooth permissions not granted")
         val session = Session()
         val gatt = peer.device.connectGatt(appContext, false, session, BluetoothDevice.TRANSPORT_LE)
@@ -314,6 +325,8 @@ class BleTransport private constructor(context: Context) {
                 ) {
                     return@withTimeoutOrNull BleResult.Failure("Write failed")
                 }
+
+                onSent()
 
                 BleResult.Success(session.reply.await())
             }

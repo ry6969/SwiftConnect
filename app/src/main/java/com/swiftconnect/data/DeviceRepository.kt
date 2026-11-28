@@ -15,4 +15,8 @@ class DeviceRepository(db: AppDatabase) {
     suspend fun deletePeripheral(address: String) = peripheralDao.deleteByAddress(address)
 
     suspend fun getPeripheral(address: String) = peripheralDao.get(address)
+
+    suspend fun getMobile(deviceId: String) = mobileDao.get(deviceId)
+    suspend fun getPeripherals() = peripheralDao.getAll()
+    suspend fun getMobiles() = mobileDao.getAll()
 }

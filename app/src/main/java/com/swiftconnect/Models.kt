@@ -3,7 +3,7 @@ package com.swiftconnect
 enum class DeviceType { MOBILE, PERIPHERAL }
 
 sealed interface DeviceStatus {
-    data class ConnectedTo(val name: String) : DeviceStatus
+    data class ConnectedTo(val name: String, val isThisPhone: Boolean = false) : DeviceStatus
     data object Nearby : DeviceStatus
     data object Offline : DeviceStatus
 }
