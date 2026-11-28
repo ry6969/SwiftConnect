@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -28,22 +29,28 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 data class Peer(val deviceId: UUID, val device: BluetoothDevice)
+/** One advertisement from another SwiftConnect phone. [version] changes when its earbud situation changes. */
+data class Sighting(val deviceId: UUID, val version: Int, val device: BluetoothDevice)
 
 sealed interface BleResult<out T> {
     data class Success<T>(val value: T) : BleResult<T>
     data class Failure(val reason: String) : BleResult<Nothing>
 }
 
-/** This install's permanent ID. Advertised over BLE, and used later to identify registered devices. */
+/** This installs permanent ID. Advertised over BLE, and used later to identify registered devices. */
 object LocalIdentity {
     fun deviceId(context: Context): UUID {
         val prefs = context.getSharedPreferences("swiftconnect", Context.MODE_PRIVATE)
@@ -75,6 +82,7 @@ class BleTransport private constructor(context: Context) {
     private var server: BluetoothGattServer? = null
     private var serverChar: BluetoothGattCharacteristic? = null
     private var advertiseCallback: AdvertiseCallback? = null
+    private val stateVersion = AtomicInteger(0)
 
     fun hasPermissions(): Boolean = listOf(
         Manifest.permission.BLUETOOTH_CONNECT,
@@ -122,8 +130,9 @@ class BleTransport private constructor(context: Context) {
 
     private fun startAdvertising() {
         val advertiser = manager?.adapter?.bluetoothLeAdvertiser ?: return
+        advertiseCallback?.let { advertiser.stopAdvertising(it) } // makes this safe to call again
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
             .setTimeout(0)
@@ -132,9 +141,13 @@ class BleTransport private constructor(context: Context) {
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
+        // 16 bytes device id + 1 byte state version.
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
-            .addManufacturerData(MANUFACTURER_ID, uuidToBytes(localId))
+            .addManufacturerData(
+                MANUFACTURER_ID,
+                uuidToBytes(localId) + byteArrayOf(stateVersion.get().toByte())
+            )
             .build()
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
@@ -146,6 +159,12 @@ class BleTransport private constructor(context: Context) {
         }
         advertiseCallback = cb
         advertiser.startAdvertising(settings, data, scanResponse, cb)
+    }
+
+    /** Call when this phone's earbud connection changes. Other phones notice and re-query. */
+    fun bumpStateVersion() {
+        stateVersion.incrementAndGet()
+        if (server != null) startAdvertising()
     }
 
     private val serverCallback = object : BluetoothGattServerCallback() {
@@ -205,9 +224,10 @@ class BleTransport private constructor(context: Context) {
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult) {
                         // The ID is in the scan response, which can arrive as a separate result.
-                        val bytes = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID) ?: return
-                        if (bytes.size != 16) return
-                        val id = bytesToUuid(bytes)
+                        val bytes = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID)
+                            ?: return
+                        if (bytes.size < 16) return
+                        val id = bytesToUuid(bytes.copyOfRange(0, 16))
                         if (id == localId || id in exclude) return
                         if (onlyIds != null && id !in onlyIds) return
                         if (matchId != null && id != matchId) return
@@ -231,6 +251,36 @@ class BleTransport private constructor(context: Context) {
                 cont.invokeOnCancellation { scanner.stopScan(callback) }
             }
         }
+
+    /** Streams every SwiftConnect advertisement while collected. Used for presence + change detection. */
+    fun observePeers(): Flow<Sighting> = callbackFlow {
+        val scanner = manager?.adapter?.bluetoothLeScanner
+        if (scanner == null || !hasPermissions()) {
+            close(IllegalStateException("BLE scanner unavailable"))
+            return@callbackFlow
+        }
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                // The id lives in the scan response, which can arrive as its own result.
+                val bytes = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID) ?: return
+                if (bytes.size < 16) return
+                val id = bytesToUuid(bytes.copyOfRange(0, 16))
+                if (id == localId) return
+                val version = if (bytes.size >= 17) bytes[16].toInt() and 0xFF else 0
+                trySend(Sighting(id, version, result.device))
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                close(IllegalStateException("scan failed ($errorCode)"))
+            }
+        }
+        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+            .build()
+        scanner.startScan(listOf(filter), settings, callback)
+        awaitClose { scanner.stopScan(callback) }
+    }
 
     // ------------------------------------------------------------------ client: request
 
@@ -314,13 +364,13 @@ class BleTransport private constructor(context: Context) {
                 gatt.setCharacteristicNotification(ch, true)
                 val cccd = ch.getDescriptor(CCCD_UUID)
                     ?: return@withTimeoutOrNull BleResult.Failure("Notification descriptor missing")
-                if (gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) != 0 ||
+                if (gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) != BluetoothStatusCodes.SUCCESS ||
                     !session.notificationsOn.await()
                 ) {
                     return@withTimeoutOrNull BleResult.Failure("Could not enable notifications")
                 }
 
-                if (gatt.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) != 0 ||
+                if (gatt.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) != BluetoothStatusCodes.SUCCESS ||
                     !session.written.await()
                 ) {
                     return@withTimeoutOrNull BleResult.Failure("Write failed")

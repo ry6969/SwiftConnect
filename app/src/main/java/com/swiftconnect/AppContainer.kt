@@ -1,5 +1,6 @@
 package com.swiftconnect
 
+import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
@@ -9,10 +10,21 @@ import com.swiftconnect.comm.HandoffResponder
 import com.swiftconnect.comm.PairingResponder
 import com.swiftconnect.data.AppDatabase
 import com.swiftconnect.data.DeviceRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
-/** Is the app's UI on screen right now? Used to decide whether to show notifications. */
+/** Is the app's UI on screen right now? Drives notifications and the status sync. */
 object AppVisibility {
-    @Volatile var inForeground = false
+    private val _flow = MutableStateFlow(false)
+    val flow: StateFlow<Boolean> = _flow
+
+    var inForeground: Boolean
+        get() = _flow.value
+        set(value) { _flow.value = value }
 }
 
 /**
@@ -21,6 +33,7 @@ object AppVisibility {
  */
 class AppContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val repo = DeviceRepository(AppDatabase.get(appContext))
     val bt: BluetoothController = BluetoothController.get(appContext)
@@ -36,6 +49,18 @@ class AppContainer private constructor(context: Context) {
 
     init {
         ble.requestHandler = { bytes -> responder.handle(bytes) }
+
+        // Whenever an audio device connects/disconnects here, change the number we advertise
+        // so other phones know to re-check us (instead of polling us).
+        scope.launch {
+            bt.events.collect { e ->
+                if (e.profile == BluetoothProfile.A2DP &&
+                    (e.state == BluetoothProfile.STATE_CONNECTED || e.state == BluetoothProfile.STATE_DISCONNECTED)
+                ) {
+                    ble.bumpStateVersion()
+                }
+            }
+        }
     }
 
     /** Safe to call many times. Starts Bluetooth profiles and the BLE server if possible. */

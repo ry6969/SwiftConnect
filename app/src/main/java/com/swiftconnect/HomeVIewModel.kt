@@ -11,11 +11,14 @@ import com.swiftconnect.bluetooth.AudioDeviceInfo
 import com.swiftconnect.bluetooth.CompanionAssociation
 import com.swiftconnect.comm.ConfirmResult
 import com.swiftconnect.comm.HandoffCoordinator
+import com.swiftconnect.comm.HandoffStage
 import com.swiftconnect.comm.HandoffState
 import com.swiftconnect.comm.OfferResult
 import com.swiftconnect.comm.PairingInitiator
 import com.swiftconnect.comm.PairingUiState
 import com.swiftconnect.comm.PeerClient
+import com.swiftconnect.comm.PeerState
+import com.swiftconnect.comm.PeerStatusTracker
 import com.swiftconnect.comm.PendingPairing
 import com.swiftconnect.data.PeripheralEntity
 import kotlinx.coroutines.CancellationException
@@ -44,32 +47,48 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val pairingResponder = core.pairingResponder
 
     private val pairingInitiator = PairingInitiator(ble, repo) { localName }
-
     private val peerClient = PeerClient(ble, repo)
     private val coordinator = HandoffCoordinator(ble, repo, bt, peerClient)
+    private val tracker = PeerStatusTracker(ble, bt, repo, peerClient, viewModelScope)
 
     /** Phone A: progress of the current handoff (drives the dialog). */
     val handoff: StateFlow<HandoffState> = coordinator.state
     private var handoffJob: Job? = null
 
+    /** "Syncing..." label while the screen has just opened. */
+    val syncing: StateFlow<Boolean> = tracker.syncing
+
     // One-shot messages for the UI (shown as Toasts).
     private val messageChannel = Channel<String>(Channel.BUFFERED)
     val messages = messageChannel.receiveAsFlow()
 
-    // Live status by device id. Not stored in the database.
-    private val runtimeStatus = MutableStateFlow<Map<String, DeviceStatus>>(emptyMap())
+    // Earbuds this phone itself holds (A2DP connected), stored upper-case.
+    private val localHeld = MutableStateFlow<Set<String>>(emptySet())
     private val selectedId = MutableStateFlow<String?>(null)
 
     val devices: StateFlow<List<Device>> = combine(
-        repo.mobiles, repo.peripherals, runtimeStatus
-    ) { mobiles, peripherals, status ->
-        mobiles.map {
-            Device(it.deviceId, it.btAddress, it.name, DeviceType.MOBILE,
-                status[it.deviceId] ?: DeviceStatus.Offline)
-        } + peripherals.map {
-            Device(it.address, it.address, it.name, DeviceType.PERIPHERAL,
-                status[it.address] ?: DeviceStatus.Offline)
+        repo.mobiles, repo.peripherals, localHeld, tracker.states
+    ) { mobiles, peripherals, held, peers ->
+        val mobileRows = mobiles.map { m ->
+            val status = when (val p = peers[m.deviceId]) {
+                is PeerState.Holds -> DeviceStatus.ConnectedTo(p.accessoryName)
+                PeerState.Nearby -> DeviceStatus.Nearby
+                else -> DeviceStatus.Offline
+            }
+            Device(m.deviceId, m.btAddress, m.name, DeviceType.MOBILE, status)
         }
+        val peripheralRows = peripherals.map { p ->
+            val remoteHolder = mobiles.firstOrNull { m ->
+                (peers[m.deviceId] as? PeerState.Holds)?.address.equals(p.address, ignoreCase = true)
+            }
+            val status = when {
+                p.address.uppercase() in held -> DeviceStatus.ConnectedTo(localName, isThisPhone = true)
+                remoteHolder != null -> DeviceStatus.ConnectedTo(remoteHolder.name)
+                else -> DeviceStatus.Offline
+            }
+            Device(p.address, p.address, p.name, DeviceType.PERIPHERAL, status)
+        }
+        mobileRows + peripheralRows
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val selected: StateFlow<Device?> = combine(devices, selectedId) { list, id ->
@@ -95,42 +114,48 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     init {
         core.startListening()
 
-        viewModelScope.launch {
-            pairingResponder.events.collect { messageChannel.send(it) }
-        }
-        // Once Bluetooth is ready, set each stored peripheral's status from this phone's own state.
+        viewModelScope.launch { pairingResponder.events.collect { messageChannel.send(it) } }
+        // "Released <earbuds> to <phone>" when another phone took the earbuds from this one.
+        viewModelScope.launch { core.responder.events.collect { messageChannel.send(it) } }
+
+        // Earbuds this phone holds: initial state once Bluetooth is ready, then live updates.
         viewModelScope.launch {
             bt.ready.first { it }
-            repo.peripherals.collect { list -> list.forEach { refreshLocalStatus(it.address) } }
+            repo.peripherals.collect { list -> list.forEach { refreshLocalHeld(it.address) } }
         }
-        // Keep it live as A2DP connects/disconnects.
         viewModelScope.launch {
             bt.events.collect { e ->
-                if (e.profile == BluetoothProfile.A2DP) refreshLocalStatus(e.address)
+                if (e.profile == BluetoothProfile.A2DP) refreshLocalHeld(e.address)
             }
         }
 
-        // "Released <earbuds> to <phone>" when another phone took the earbuds from this one.
+        // Status sync only while the screen is visible: one scan, a few queries, no polling.
         viewModelScope.launch {
-            core.responder.events.collect { messageChannel.send(it) }
+            AppVisibility.flow.collect { visible -> if (visible) tracker.start() else tracker.stop() }
+        }
+
+        // Don't compete with a handoff for Bluetooth connections.
+        viewModelScope.launch {
+            coordinator.state.collect { s ->
+                val busy = when (s.stage) {
+                    HandoffStage.IDLE, HandoffStage.DONE, HandoffStage.FAILED -> false
+                    else -> true
+                }
+                tracker.setPaused(busy)
+            }
         }
     }
 
-    private fun refreshLocalStatus(address: String) {
-        setStatus(
-            address,
-            if (bt.isA2dpConnected(address)) DeviceStatus.ConnectedTo(localName, isThisPhone = true)
-            else DeviceStatus.Offline
-        )
+    private fun refreshLocalHeld(address: String) {
+        val key = address.uppercase()
+        val held = bt.isA2dpConnected(address)
+        localHeld.update { if (held) it + key else it - key }
     }
 
     fun onPermissionResult() = core.startListening()
 
     fun select(device: Device) { selectedId.value = device.id }
     fun dismissDetails() { selectedId.value = null }
-
-    fun setStatus(id: String, status: DeviceStatus) =
-        runtimeStatus.update { it + (id to status) }
 
     fun delete(device: Device) {
         viewModelScope.launch {
@@ -253,8 +278,6 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // TEMPORARY test cycle (like BTProbe): release, wait 3s, reconnect.
-    // Becomes the real handoff in Step 8.
     // ------------------------------------------------------------ handoff (Step 8)
 
     fun onSwitchHere(device: Device) {
@@ -276,7 +299,6 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private companion object {
-        const val TAG = "SwiftConnect"
         const val CODE_WINDOW_MS = 10_000L
     }
 }

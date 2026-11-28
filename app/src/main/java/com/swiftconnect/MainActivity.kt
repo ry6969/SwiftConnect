@@ -3,6 +3,7 @@ package com.swiftconnect
 import android.Manifest
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -84,7 +86,6 @@ import com.swiftconnect.comm.PairingUiState
 import com.swiftconnect.comm.PendingPairing
 import com.swiftconnect.ui.theme.SwiftConnectTheme
 import kotlinx.coroutines.delay
-import android.provider.Settings
 
 private val Ink = Color(0xFF0A0F24)
 private val Primary = Color(0xFF3D82F6)
@@ -147,6 +148,7 @@ fun HomeScreen(vm: HomeViewModel) {
     val selected by vm.selected.collectAsState()
     val incoming by vm.incomingPairing.collectAsState()
     val handoff by vm.handoff.collectAsState()
+    val syncing by vm.syncing.collectAsState()
 
     val context = LocalContext.current
     LaunchedEffect(Unit) {
@@ -161,7 +163,8 @@ fun HomeScreen(vm: HomeViewModel) {
         onDelete = vm::delete,
         onAddMobile = vm::onAddMobile,
         onAddPeripheral = vm::onAddPeripheral,
-        onSwitchHere = vm::onSwitchHere
+        onSwitchHere = vm::onSwitchHere,
+        syncing = syncing
     )
 
     vm.pickerOptions?.let { options ->
@@ -385,7 +388,8 @@ fun HomeContent(
     onDelete: (Device) -> Unit,
     onAddMobile: () -> Unit,
     onAddPeripheral: () -> Unit,
-    onSwitchHere: (Device) -> Unit
+    onSwitchHere: (Device) -> Unit,
+    syncing: Boolean = false
 ) {
     val mobiles = devices.filter { it.type == DeviceType.MOBILE }
     val peripherals = devices.filter { it.type == DeviceType.PERIPHERAL }
@@ -405,7 +409,7 @@ fun HomeContent(
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            AppTopLogo()
+            AppTopLogo(syncing = syncing)
             HeaderTagLine()
 
             SubHeaderWithButton(deviceCount = mobiles.size, mainText = "Mobile Devices", onAddClick = onAddMobile)
@@ -434,7 +438,7 @@ fun HomeContent(
 }
 
 @Composable
-fun AppTopLogo(modifier: Modifier = Modifier) {
+fun AppTopLogo(modifier: Modifier = Modifier, syncing: Boolean = false) {
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -451,9 +455,13 @@ fun AppTopLogo(modifier: Modifier = Modifier) {
             fontSize = 19.sp,
             fontWeight = FontWeight.Bold
         )
+
+        if (syncing) {
+            Spacer(Modifier.weight(1f))
+            Text("Syncing...", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Muted)
+        }
     }
 }
-
 @Composable
 fun HeaderTagLine(modifier: Modifier = Modifier) {
     Column(modifier = modifier) {
@@ -640,7 +648,7 @@ fun PeripheralRow(device: Device, onClick: () -> Unit, onSwitchHere: () -> Unit)
         Spacer12()
         DeviceTexts(device, Modifier.weight(1f))
         val heldHere = (device.status as? DeviceStatus.ConnectedTo)?.isThisPhone == true
-        if (!heldHere) {
+        if (!heldHere && device.status != DeviceStatus.Offline) {
             Spacer12()
             NeoButton(
                 text = "Switch Here", container = Primary, content = Ink,
