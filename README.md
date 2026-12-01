@@ -302,11 +302,11 @@ Fill in after testing.
 
 ## Contributors
 
-| Contributor Name | Role / GitHub |
-|---|---|
-| **[Contributor 1 Name]** | _[Add Role / GitHub Handle]_ |
-| **[Contributor 2 Name]** | _[Add Role / GitHub Handle]_ |
-| **[Contributor 3 Name]** | _[Add Role / GitHub Handle]_ |
+| Contributor Name                 | Role / GitHub                                                    |
+|----------------------------------|------------------------------------------------------------------|
+| **[Canalita, Harry D.]**         | _[Lead Developer / ry6969]_                               |
+| **[Gupilan, Shanlee Yvonne T.]** | _[UI Design, Documentation, Experience Testing / Shanleegupilan8]_ |
+| **[Mendoza, Laurence ]**         | _[UI Asset Design, Documentation, Presentation / laur0819codes]_ |
 
 ---
 
